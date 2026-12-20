@@ -645,16 +645,18 @@ impl Launcher {
     }
 
     /// Whether the start under way can be stopped for its instance's pre-launch command, which
-    /// Windows runs to its end before the game.
+    /// Windows runs to its end before the game: until its thread goes on to create the game's
+    /// process (#17333).
     pub(crate) fn pre_launch_stoppable(&self) -> bool {
-        self.pre_launch_stop.is_some()
+        (self.pre_launch_stop.as_ref()).is_some_and(|stop| !backend::has_started(stop))
     }
 
     /// Stops the start under way, its pre-launch command with what it started; once that
-    /// succeeded, the game still does not start.
+    /// succeeded, the game still does not start. Nothing once its thread has gone on to create
+    /// the game's process: the button goes when the window takes the game.
     pub(crate) fn stop_pre_launch(&self) {
         if let Some(stop) = &self.pre_launch_stop {
-            stop.store(true, Ordering::Relaxed);
+            backend::stop_unless_started(stop);
         }
     }
 

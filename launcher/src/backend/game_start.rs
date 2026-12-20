@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 /// A command whose run folder is set up, with what holds that folder, but no process yet.
@@ -105,24 +105,56 @@ impl RunFolder {
 }
 
 /// Starts a prepared game from its start's thread: its run folder first, then, unless `stop`
-/// was set meanwhile (Cancel, or the window closing), its process. Stopped, no process is
-/// created and the run folder is let go.
-pub fn start_game(cmd: Command, stop: &AtomicBool, tx: &Sender<Msg>) -> Result<Started, String> {
+/// was set meanwhile (the Stop button, or the window closing), its process. Stopped, no process
+/// is created and the run folder is let go. Once it has read `stop` unset it has started: the
+/// Stop button no longer stops it ([`stop_unless_started`]).
+pub fn start_game(
+    cmd: Command,
+    stop: &Arc<AtomicBool>,
+    tx: &Sender<Msg>,
+) -> Result<Started, String> {
     let folder = stage(Job::Client, cmd)?;
-    let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-    crate::launch::unless_stopped(Ok(folder), Some(stop))?.spawn(tx)
+    let mut started = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = crate::launch::unless_stopped(Ok(folder), Some(stop))?;
+    started.retain(|s| s.strong_count() > 0);
+    started.push(Arc::downgrade(stop));
+    folder.spawn(tx)
 }
 
-/// Held while a start reads its Stop and creates its process ([`start_game`]), and while
-/// [`stop_start`] sets that Stop: closing the window comes either before the check (no game) or
-/// once the process exists (it keeps running), never while it is being created.
-static SPAWNING: Mutex<()> = Mutex::new(());
+/// The Stops of the starts that have read theirs and gone on to create their process. Held
+/// while a start reads its Stop and creates its process ([`start_game`]), and while the window
+/// sets a Stop ([`stop_start`], [`stop_unless_started`]): a Stop lands either before the check
+/// (no game) or once the process exists, never while it is being created.
+static SPAWNING: Mutex<Vec<Weak<AtomicBool>>> = Mutex::new(Vec::new());
 
 /// Sets a start's `stop` once no start is creating its process: for the window closing, which
-/// must not exit halfway through a spawn. Waits at most for one process to be created.
+/// must not exit halfway through a spawn. Waits at most for one process to be created. A start
+/// that has started keeps its game, as a running game does when the launcher closes.
 pub fn stop_start(stop: &AtomicBool) {
     let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
     stop.store(true, Ordering::Relaxed);
+}
+
+/// The Stop button during a start: sets `stop` unless the start has already started (read it
+/// unset and gone on to create its process), so a press is either honoured or does nothing,
+/// never taken and then ignored. True when it was set.
+pub fn stop_unless_started(stop: &Arc<AtomicBool>) -> bool {
+    let started = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    if is_started(&started, stop) {
+        return false;
+    }
+    stop.store(true, Ordering::Relaxed);
+    true
+}
+
+/// Whether the start with `stop` has read it unset and gone on to create its process: its Stop
+/// button has nothing left to stop.
+pub fn has_started(stop: &Arc<AtomicBool>) -> bool {
+    is_started(&SPAWNING.lock().unwrap_or_else(|e| e.into_inner()), stop)
+}
+
+fn is_started(started: &[Weak<AtomicBool>], stop: &Arc<AtomicBool>) -> bool {
+    (started.iter()).any(|s| s.upgrade().is_some_and(|s| Arc::ptr_eq(&s, stop)))
 }
 
 /// Hands a started game (or why it didn't start) to the window with `send`, then reads its
@@ -210,11 +242,40 @@ mod tests {
         assert!(stop.load(Ordering::Relaxed));
     }
 
+    /// The Stop button stops a start until its thread goes on to create the game's process; a
+    /// press after that does nothing, rather than being taken and then ignored.
+    #[test]
+    fn the_stop_button_stops_a_start_only_until_it_creates_its_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = channel();
+        let waiting = Arc::new(AtomicBool::new(false));
+        assert!(!has_started(&waiting));
+        assert!(stop_unless_started(&waiting));
+        assert!(start_game(says("stopped", dir.path()), &waiting, &tx).is_err());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = start_game(says("started", dir.path()), &stop, &tx);
+        assert!(has_started(&stop));
+        assert!(!stop_unless_started(&stop));
+        assert!(!stop.load(Ordering::Relaxed), "a late press sets nothing");
+        hand_over(started, |launched| {
+            let _ = tx.send(Msg::JarClient {
+                run: None,
+                started: Box::new(launched),
+                found: Box::default(),
+            });
+        });
+        assert!(
+            matches!(&until_exit(&rx)[0], Msg::JarClient { started, .. } if started.is_ok()),
+            "the game started"
+        );
+    }
+
     #[test]
     fn the_window_holds_the_game_before_its_lines_and_its_end_arrive() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
         let started = start_game(says("hello", dir.path()), &stop, &tx);
         hand_over(started, |launched| {
             // The game has long printed its line and exited by the time the window takes it.
@@ -242,7 +303,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         // Set before the run folder is done, as a Cancel pressed meanwhile is.
-        let stop = AtomicBool::new(true);
+        let stop = Arc::new(AtomicBool::new(true));
         let refused = match start_game(says("started", dir.path()), &stop, &tx) {
             Ok(_) => panic!("a stopped start created its process"),
             Err(why) => why,
@@ -269,6 +330,7 @@ mod tests {
             let launcher_home = tempfile::tempdir().unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
+                    "--include-ignored",
                     "--exact",
                     "backend::game_start::tests::a_stopped_start_lets_its_windows_run_folder_go",
                     "--nocapture",
@@ -310,7 +372,7 @@ mod tests {
         };
         let (tx, rx) = channel();
 
-        assert!(start_game(game(), &AtomicBool::new(true), &tx).is_err());
+        assert!(start_game(game(), &Arc::new(AtomicBool::new(true)), &tx).is_err());
         let slot_game = fs::read_dir(crate::backend::data_dir().join("run"))
             .unwrap()
             .next()
@@ -321,7 +383,7 @@ mod tests {
         assert!(slot_game.join("tools/tool.py").is_file());
 
         // The slot's lock went with the stopped start: the next Play sets it up and starts.
-        let started = start_game(game(), &AtomicBool::new(false), &tx);
+        let started = start_game(game(), &Arc::new(AtomicBool::new(false)), &tx);
         hand_over(started, |launched| assert!(launched.is_ok()));
         assert!(matches!(
             until_exit(&rx).last(),
