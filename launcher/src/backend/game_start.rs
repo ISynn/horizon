@@ -8,7 +8,7 @@ use super::{play_log, prepare_command, process_output, Job, Msg, Running, Runtim
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -109,7 +109,20 @@ impl RunFolder {
 /// created and the run folder is let go.
 pub fn start_game(cmd: Command, stop: &AtomicBool, tx: &Sender<Msg>) -> Result<Started, String> {
     let folder = stage(Job::Client, cmd)?;
+    let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
     crate::launch::unless_stopped(Ok(folder), Some(stop))?.spawn(tx)
+}
+
+/// Held while a start reads its Stop and creates its process ([`start_game`]), and while
+/// [`stop_start`] sets that Stop: closing the window comes either before the check (no game) or
+/// once the process exists (it keeps running), never while it is being created.
+static SPAWNING: Mutex<()> = Mutex::new(());
+
+/// Sets a start's `stop` once no start is creating its process: for the window closing, which
+/// must not exit halfway through a spawn. Waits at most for one process to be created.
+pub fn stop_start(stop: &AtomicBool) {
+    let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    stop.store(true, Ordering::Relaxed);
 }
 
 /// Hands a started game (or why it didn't start) to the window with `send`, then reads its
@@ -175,6 +188,26 @@ mod tests {
                 return seen;
             }
         }
+    }
+
+    /// Closing the window while a start creates its process waits for the process to exist,
+    /// then sets the Stop; with no spawn under way it sets it at once.
+    #[test]
+    fn closing_waits_for_a_spawn_under_way() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let closing = std::thread::spawn({
+            let stop = stop.clone();
+            move || stop_start(&stop)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !stop.load(Ordering::Relaxed),
+            "the spawn under way finishes first"
+        );
+        drop(spawning);
+        closing.join().unwrap();
+        assert!(stop.load(Ordering::Relaxed));
     }
 
     #[test]

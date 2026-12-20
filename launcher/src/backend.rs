@@ -5298,7 +5298,9 @@ pub fn spawn_attached(cmd: &mut Command) -> std::io::Result<std::process::Child>
 }
 
 mod game_start;
-pub use game_start::{hand_over, spawn, stage, start_game, Launched, RunFolder, Started};
+pub use game_start::{
+    hand_over, spawn, stage, start_game, stop_start, Launched, RunFolder, Started,
+};
 
 mod settings;
 pub use settings::{Appearance, Settings, WhilePlaying};

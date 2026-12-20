@@ -2,7 +2,7 @@
 //! the assets, updating registry mods, reading the sign-in, a pack's carried mods and the Java
 //! jars can take minutes on a modded instance, and the window said only "Starting".
 use horizon_launcher::backend::{self, Msg};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
@@ -88,12 +88,13 @@ pub(crate) fn track(stop: &Arc<AtomicBool>) {
 }
 
 /// Closing the window stops the start under way: a game whose run folder is still being set up
-/// is not started once the window is gone (`backend::start_game`). One already started keeps
-/// running, as a game does when the launcher closes.
+/// is not started once the window is gone (`backend::start_game`). One already started, or
+/// being created right then (`backend::stop_start` waits for it), keeps running, as a game does
+/// when the launcher closes.
 pub(crate) fn stop_on_quit() {
     let starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(stop) = starting.upgrade() {
-        stop.store(true, Ordering::Relaxed);
+        backend::stop_start(&stop);
     }
 }
 
@@ -127,6 +128,7 @@ impl PlayStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     /// Closing the window sets the Stop of the start under way, which `backend::start_game`
     /// reads once the run folder is set up; a start that ended (its Stop dropped) is left alone.
