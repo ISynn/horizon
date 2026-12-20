@@ -1,12 +1,15 @@
 //! A controller drives the launcher, as a Steam Deck in Game Mode has no keyboard or mouse: the
 //! D-pad or the left stick moves the focus (`pad_nav`), A presses what has it, B goes back as
-//! Escape does, LB and RB change the page and the right stick scrolls.
+//! Escape does, LB and RB change the page and the right stick scrolls. Y presses Home's Play
+//! from any page, LT and RT change the selected instance's tab, and Menu opens Settings (#16429).
 //!
 //! The pads are read on a thread of their own with gilrs, the library the game reads them with,
 //! and every pad counts as one: Steam Input's virtual pad and the Deck's own controls, or two
 //! pads on a desk, don't press twice. What they do reaches the window as [`Press`]es.
 
+use crate::home_tabs::HomeTab;
 use crate::pad_nav::{self, Dir, Want};
+use crate::widgets::SelectedGameState;
 use crate::{Launcher, Page};
 use gpui::{point, px, Context, Window};
 use std::sync::atomic::Ordering;
@@ -26,6 +29,12 @@ pub(crate) enum Press {
     /// The right stick, as far as it is pushed each way (up and right positive), sent every
     /// [`TICK`] while it is pushed.
     Scroll(f32, f32),
+    /// Y (△, Nintendo X by position): Home's Play, from any page.
+    Play,
+    /// LT (-1) or RT (+1): the selected instance's tab before or after the open one, on Home.
+    Tab(i8),
+    /// Menu (Options, +): Settings, or back from it.
+    Settings,
 }
 
 /// How often the thread looks at a held pad: the repeat of a held direction and the right
@@ -89,8 +98,57 @@ impl Launcher {
                 window.defer(cx, move |window, cx| pad_nav::scroll(by, window, cx));
             }
             Press::Page(by) => self.pad_page(by),
+            Press::Play => self.pad_play(window),
+            Press::Tab(by) => self.pad_tab(by, cx),
+            Press::Settings => self.pad_settings(),
         }
         cx.notify();
+    }
+
+    /// Y: Home's Play pressed, from any page, so it does whatever the button does there (Play,
+    /// Prepare & play, Build and play, Update, Sign in to play) and nothing while it is greyed
+    /// out or a dialog covers it. With the selected instance's game running or starting the
+    /// button is Stop: then Y only brings Home up, as a press meant to play never stops a game.
+    fn pad_play(&mut self, window: &mut Window) {
+        self.go(Page::Play);
+        if !matches!(
+            self.selected_game_state(),
+            SelectedGameState::SelectedRunning { .. } | SelectedGameState::SelectedStarting
+        ) {
+            pad_nav::ask(Want::Play, window);
+        }
+    }
+
+    /// LT and RT: the selected instance's tab before or after the open one on Home, in the
+    /// strip's order and round from the last to the first. Nothing on the other pages.
+    fn pad_tab(&mut self, by: i8, cx: &mut Context<Self>) {
+        if self.page != Page::Play {
+            return;
+        }
+        // The strips as they draw: the glass one has no Overview (Home's head shows it), and
+        // falls back to Mods where the other falls back to Overview.
+        let glass = self.theme.glass;
+        let tabs: Vec<HomeTab> = (self.home_tab_list(cx).into_iter())
+            .map(|(tab, _)| tab)
+            .filter(|&tab| !(glass && tab == HomeTab::Overview))
+            .collect();
+        let fallback = if glass {
+            HomeTab::Mods
+        } else {
+            HomeTab::Overview
+        };
+        if let Some(tab) = next_tab(&tabs, self.home_tab, fallback, by) {
+            self.home_tab = tab;
+        }
+    }
+
+    /// Menu: Settings, and from Settings back to the page under it.
+    fn pad_settings(&mut self) {
+        if self.page == Page::Settings {
+            self.go(self.behind);
+        } else {
+            self.go(Page::Settings);
+        }
     }
 
     /// LB and RB: the page before or after this one in the top bar, round from the last to the
@@ -112,6 +170,19 @@ impl Launcher {
     }
 }
 
+/// The tab `by` along from `open` in `tabs`, round from the last to the first. A tab no longer
+/// in the strip is read as `fallback`, else the first, as the strip shows it open.
+fn next_tab(tabs: &[HomeTab], open: HomeTab, fallback: HomeTab, by: i8) -> Option<HomeTab> {
+    if tabs.is_empty() {
+        return None;
+    }
+    let at = (tabs.iter().position(|&t| t == open))
+        .or_else(|| tabs.iter().position(|&t| t == fallback))
+        .unwrap_or(0);
+    let next = (at as isize + isize::from(by)).rem_euclid(tabs.len() as isize) as usize;
+    Some(tabs[next])
+}
+
 /// What every pad together holds at one moment, sticks raw: the thresholds (with hysteresis)
 /// are the Reader's, which alone knows what was held last.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -123,6 +194,10 @@ struct Held {
     b: bool,
     lb: bool,
     rb: bool,
+    y: bool,
+    lt: bool,
+    rt: bool,
+    menu: bool,
     /// The right stick, pushed furthest of the pads: (right, up).
     right: (f32, f32),
 }
@@ -169,8 +244,8 @@ struct Reader {
     stick: Option<Dir>,
     /// Whether the right stick is already scrolling, kept through its band likewise.
     scrolling: bool,
-    /// A, B, LB, RB, in that order.
-    buttons: [ButtonHold; 4],
+    /// A, B, LB, RB, Y, LT, RT and Menu, in that order.
+    buttons: [ButtonHold; 8],
     /// The direction held last read, when it moved last and whether it has begun repeating.
     moving: Option<(Dir, Instant, bool)>,
     /// What the last read held, for busy(): its direction and scroll.
@@ -219,6 +294,18 @@ impl Reader {
         }
         if self.buttons[3].press(now.rb, at) {
             presses.push(Press::Page(1));
+        }
+        if self.buttons[4].press(now.y, at) {
+            presses.push(Press::Play);
+        }
+        if self.buttons[5].press(now.lt, at) {
+            presses.push(Press::Tab(-1));
+        }
+        if self.buttons[6].press(now.rt, at) {
+            presses.push(Press::Tab(1));
+        }
+        if self.buttons[7].press(now.menu, at) {
+            presses.push(Press::Settings);
         }
         let reach = now.right.0.hypot(now.right.1);
         if self.scrolling && reach < SCROLL_RELEASES {
@@ -318,6 +405,11 @@ fn held(gilrs: &gilrs::Gilrs) -> Held {
         held.b |= pad.is_pressed(Button::East);
         held.lb |= pad.is_pressed(Button::LeftTrigger);
         held.rb |= pad.is_pressed(Button::RightTrigger);
+        held.y |= pad.is_pressed(Button::North);
+        // gilrs names the bumpers LeftTrigger and RightTrigger, and the triggers ...2.
+        held.lt |= pad.is_pressed(Button::LeftTrigger2);
+        held.rt |= pad.is_pressed(Button::RightTrigger2);
+        held.menu |= pad.is_pressed(Button::Start);
         let dpad = [
             (Button::DPadUp, Dir::Up),
             (Button::DPadDown, Dir::Down),
@@ -443,6 +535,73 @@ mod tests {
         assert_eq!(r.read(right(0.05), t0), vec![]);
         // Back in the band without passing the dead zone again: not scrolling.
         assert_eq!(r.read(right(0.15), t0), vec![]);
+    }
+
+    #[test]
+    fn y_the_triggers_and_menu_press_once_per_hold() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let cases: [(Held, Press); 4] = [
+            (
+                Held {
+                    y: true,
+                    ..Held::default()
+                },
+                Press::Play,
+            ),
+            (
+                Held {
+                    lt: true,
+                    ..Held::default()
+                },
+                Press::Tab(-1),
+            ),
+            (
+                Held {
+                    rt: true,
+                    ..Held::default()
+                },
+                Press::Tab(1),
+            ),
+            (
+                Held {
+                    menu: true,
+                    ..Held::default()
+                },
+                Press::Settings,
+            ),
+        ];
+        let mut r = Reader::default();
+        let mut t = 0;
+        for (held, press) in cases {
+            // Seen down, settled, then held on: one press. A flicker before it presses nothing.
+            assert_eq!(r.read(held, ms(t)), vec![]);
+            assert_eq!(r.read(Held::default(), ms(t + 10)), vec![]);
+            assert_eq!(r.read(held, ms(t + 20)), vec![]);
+            assert_eq!(r.read(held, ms(t + 60)), vec![press]);
+            assert_eq!(r.read(held, ms(t + 400)), vec![]);
+            assert_eq!(r.read(Held::default(), ms(t + 410)), vec![]);
+            t += 500;
+        }
+    }
+
+    #[test]
+    fn the_triggers_go_round_the_tabs_the_strip_shows() {
+        use HomeTab::*;
+        let tabs = [Mods, Worlds, Multiplayer, Console];
+        assert_eq!(next_tab(&tabs, Worlds, Mods, 1), Some(Multiplayer));
+        assert_eq!(next_tab(&tabs, Worlds, Mods, -1), Some(Mods));
+        // Round from the last to the first, and back.
+        assert_eq!(next_tab(&tabs, Console, Mods, 1), Some(Mods));
+        assert_eq!(next_tab(&tabs, Mods, Mods, -1), Some(Console));
+        // An open tab the strip no longer has (no screenshots left) counts as the one it shows
+        // open instead, and with that one gone too, the first.
+        assert_eq!(next_tab(&tabs, Screenshots, Mods, 1), Some(Worlds));
+        assert_eq!(
+            next_tab(&[Worlds, Console], Screenshots, Mods, 1),
+            Some(Console)
+        );
+        assert_eq!(next_tab(&[], Mods, Mods, 1), None);
     }
 
     #[test]

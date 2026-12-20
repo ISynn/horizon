@@ -92,6 +92,9 @@ pub(crate) enum Want {
     Move(Dir),
     /// A: press the focused control, or focus Play when nothing has the focus.
     Activate,
+    /// Y: focus Play wherever the focus is, and press it, as A would. Nothing when no Play can
+    /// be reached (a dialog over it, another page).
+    Play,
 }
 
 thread_local! {
@@ -147,6 +150,14 @@ fn answer(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    if want == Want::Play {
+        let play =
+            (0..drawn.len()).find(|&i| drawn[i].kind == Kind::Home && drawn[i].reachable(window));
+        if play.is_some_and(|i| focus(i, drawn, window, cx)) {
+            key("enter", window, cx);
+        }
+        return false;
+    }
     let focused = window.focused(cx);
     let current = focused
         .as_ref()
@@ -166,6 +177,8 @@ fn answer(
             }
             false
         }
+        // Answered above, whatever has the focus.
+        Want::Play => false,
         Want::Move(dir) => {
             let here = &drawn[c];
             let here_reachable = here.reachable(window);
