@@ -629,7 +629,18 @@ impl Launcher {
                     vars,
                 ))
             });
-            let _ = tx.send(Msg::JavaGame(instance.id, instance.home, cmd));
+            // Started here, not in the window (#17333): see the Horizon start's thread.
+            let started = cmd.and_then(|(cmd, vars)| {
+                backend::start_game(cmd, &stop, &tx).map(|started| (started, vars))
+            });
+            let (started, vars) = match started {
+                Ok((started, vars)) => (Ok(started), vars),
+                Err(e) => (Err(e), Vec::new()),
+            };
+            backend::hand_over(started, |started| {
+                let game = started.map(|launched| (launched, vars));
+                play_step::send_now(&tx, Msg::JavaGame(instance.id, instance.home, game))
+            });
         });
     }
 
@@ -656,6 +667,7 @@ impl Launcher {
         let stop = std::sync::Arc::default();
         self.pre_launch_stop = (cfg!(windows) && !launch.pre_launch.trim().is_empty())
             .then(|| std::sync::Arc::clone(&stop));
+        play_step::track(&stop);
         stop
     }
 
@@ -925,20 +937,39 @@ impl Launcher {
                 let prepared = jar_launch::prepare(cmd, profile, &launch, &stop, &tx, &mut steps);
                 prepared.map(|cmd| (cmd, run))
             });
-            steps.end();
-            let (run, prepared) = match prepared {
-                Ok((cmd, run)) => (run, Ok(cmd)),
-                Err(e) => (None, Err(e)),
+            // The run folder (on Windows a copy of the version, seconds under a virus scanner)
+            // and the process, here rather than in the window, which stayed frozen (#17333).
+            let (run, started) = match prepared {
+                Ok((cmd, run)) => {
+                    steps.say(
+                        "spawn",
+                        "starting the game",
+                        tr("Starting the game…").into(),
+                    );
+                    let started = backend::start_game(cmd, &stop, &tx);
+                    match &started {
+                        Ok(_) => steps.end(),
+                        Err(_) if stop.load(Ordering::Relaxed) => steps.end_with("stopped"),
+                        Err(_) => steps.fail(backend::PlayStepFailure::Failed),
+                    }
+                    (run, started)
+                }
+                Err(e) => {
+                    steps.end();
+                    (None, Err(e))
+                }
             };
-            found.sent = Instant::now();
-            play_step::send_now(
-                &tx,
-                Msg::JarClient {
-                    run,
-                    prepared: Box::new(prepared),
-                    found: Box::new(found),
-                },
-            );
+            backend::hand_over(started, |started| {
+                found.sent = Instant::now();
+                play_step::send_now(
+                    &tx,
+                    Msg::JarClient {
+                        run,
+                        started: Box::new(started),
+                        found: Box::new(found),
+                    },
+                )
+            });
         });
     }
 
