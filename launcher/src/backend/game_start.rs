@@ -106,8 +106,9 @@ impl RunFolder {
 
 /// Starts a prepared game from its start's thread: its run folder first, then, unless `stop`
 /// was set meanwhile (the Stop button, or the window closing), its process. Stopped, no process
-/// is created and the run folder is let go. Once it has read `stop` unset it has started: the
-/// Stop button no longer stops it ([`stop_unless_started`]).
+/// is created and the run folder is let go. Once it has read `stop` unset it has started: a
+/// press of the Stop button is kept for the window, which stops the game when it takes it
+/// ([`stop_unless_started`], [`take_late_stop`]).
 pub fn start_game(
     cmd: Command,
     stop: &Arc<AtomicBool>,
@@ -116,16 +117,26 @@ pub fn start_game(
     let folder = stage(Job::Client, cmd)?;
     let mut started = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
     let folder = crate::launch::unless_stopped(Ok(folder), Some(stop))?;
-    started.retain(|s| s.strong_count() > 0);
-    started.push(Arc::downgrade(stop));
+    started.retain(|s| s.stop.strong_count() > 0);
+    started.push(Commit {
+        stop: Arc::downgrade(stop),
+        late_stop: false,
+    });
     folder.spawn(tx)
+}
+
+/// A start that has read its Stop unset and gone on to create its process.
+struct Commit {
+    stop: Weak<AtomicBool>,
+    /// The Stop button was pressed after that: the window stops the game once it takes it.
+    late_stop: bool,
 }
 
 /// The Stops of the starts that have read theirs and gone on to create their process. Held
 /// while a start reads its Stop and creates its process ([`start_game`]), and while the window
 /// sets a Stop ([`stop_start`], [`stop_unless_started`]): a Stop lands either before the check
 /// (no game) or once the process exists, never while it is being created.
-static SPAWNING: Mutex<Vec<Weak<AtomicBool>>> = Mutex::new(Vec::new());
+static SPAWNING: Mutex<Vec<Commit>> = Mutex::new(Vec::new());
 
 /// Sets a start's `stop` once no start is creating its process: for the window closing, which
 /// must not exit halfway through a spawn. Waits at most for one process to be created. A start
@@ -136,25 +147,38 @@ pub fn stop_start(stop: &AtomicBool) {
 }
 
 /// The Stop button during a start: sets `stop` unless the start has already started (read it
-/// unset and gone on to create its process), so a press is either honoured or does nothing,
-/// never taken and then ignored. True when it was set.
+/// unset and gone on to create its process). Started, the press is kept instead, for the
+/// window to stop the game as soon as it takes it ([`take_late_stop`]): a press is never taken
+/// and then ignored. True when `stop` was set.
 pub fn stop_unless_started(stop: &Arc<AtomicBool>) -> bool {
-    let started = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-    if is_started(&started, stop) {
+    let mut started = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(commit) = commit_of(&mut started, stop) {
+        commit.late_stop = true;
         return false;
     }
     stop.store(true, Ordering::Relaxed);
     true
 }
 
+/// Whether the Stop button was pressed after the start with `stop` went on to create its
+/// process: the window, taking the game, stops it. Told once.
+pub fn take_late_stop(stop: &Arc<AtomicBool>) -> bool {
+    let mut started = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    commit_of(&mut started, stop).is_some_and(|c| std::mem::take(&mut c.late_stop))
+}
+
 /// Whether the start with `stop` has read it unset and gone on to create its process: its Stop
 /// button has nothing left to stop.
 pub fn has_started(stop: &Arc<AtomicBool>) -> bool {
-    is_started(&SPAWNING.lock().unwrap_or_else(|e| e.into_inner()), stop)
+    commit_of(
+        &mut SPAWNING.lock().unwrap_or_else(|e| e.into_inner()),
+        stop,
+    )
+    .is_some()
 }
 
-fn is_started(started: &[Weak<AtomicBool>], stop: &Arc<AtomicBool>) -> bool {
-    (started.iter()).any(|s| s.upgrade().is_some_and(|s| Arc::ptr_eq(&s, stop)))
+fn commit_of<'a>(started: &'a mut [Commit], stop: &Arc<AtomicBool>) -> Option<&'a mut Commit> {
+    (started.iter_mut()).find(|c| c.stop.upgrade().is_some_and(|s| Arc::ptr_eq(&s, stop)))
 }
 
 /// Hands a started game (or why it didn't start) to the window with `send`, then reads its
@@ -243,9 +267,10 @@ mod tests {
     }
 
     /// The Stop button stops a start until its thread goes on to create the game's process; a
-    /// press after that does nothing, rather than being taken and then ignored.
+    /// press after that, before the window takes the game, is kept for the window to stop it,
+    /// rather than being taken and then ignored.
     #[test]
-    fn the_stop_button_stops_a_start_only_until_it_creates_its_game() {
+    fn the_stop_button_stops_a_start_or_the_game_it_created() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let waiting = Arc::new(AtomicBool::new(false));
@@ -256,8 +281,18 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let started = start_game(says("started", dir.path()), &stop, &tx);
         assert!(has_started(&stop));
+        assert!(!take_late_stop(&stop), "no press yet");
+        // A press between the process being created and the window taking it.
         assert!(!stop_unless_started(&stop));
-        assert!(!stop.load(Ordering::Relaxed), "a late press sets nothing");
+        assert!(
+            !stop.load(Ordering::Relaxed),
+            "the started thread is not told"
+        );
+        assert!(
+            take_late_stop(&stop),
+            "the window is, to stop the game it takes"
+        );
+        assert!(!take_late_stop(&stop), "once");
         hand_over(started, |launched| {
             let _ = tx.send(Msg::JarClient {
                 run: None,

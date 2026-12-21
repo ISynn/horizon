@@ -5299,8 +5299,8 @@ pub fn spawn_attached(cmd: &mut Command) -> std::io::Result<std::process::Child>
 
 mod game_start;
 pub use game_start::{
-    hand_over, has_started, spawn, stage, start_game, stop_start, stop_unless_started, Launched,
-    RunFolder, Started,
+    hand_over, has_started, spawn, stage, start_game, stop_start, stop_unless_started,
+    take_late_stop, Launched, RunFolder, Started,
 };
 
 mod settings;

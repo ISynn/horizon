@@ -652,12 +652,19 @@ impl Launcher {
     }
 
     /// Stops the start under way, its pre-launch command with what it started; once that
-    /// succeeded, the game still does not start. Nothing once its thread has gone on to create
-    /// the game's process: the button goes when the window takes the game.
+    /// succeeded, the game still does not start. Once its thread has gone on to create the
+    /// game's process, the game is stopped as soon as the window takes it
+    /// ([`Self::take_pre_launch_stop`]).
     pub(crate) fn stop_pre_launch(&self) {
         if let Some(stop) = &self.pre_launch_stop {
             backend::stop_unless_started(stop);
         }
+    }
+
+    /// Lets the start's Stop go as the window takes its result: whether Stop was pressed after
+    /// its thread went on to create the game's process, so the game it took is to be stopped.
+    pub(crate) fn take_pre_launch_stop(&mut self) -> bool {
+        (self.pre_launch_stop.take()).is_some_and(|stop| backend::take_late_stop(&stop))
     }
 
     /// The Stop for a start with `launch`, handed to the start's thread; the window keeps it

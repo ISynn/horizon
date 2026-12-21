@@ -127,7 +127,7 @@ impl Launcher {
                 Msg::JavaGame(id, home, game) => {
                     self.starting_client = None;
                     self.starting_instance = None;
-                    self.pre_launch_stop = None;
+                    let stopped = self.take_pre_launch_stop();
                     match game {
                         Ok((launched, vars)) => {
                             self.client_vars = vars;
@@ -135,7 +135,12 @@ impl Launcher {
                             self.client_home = Some(home);
                             self.client_run = Some((id, Instant::now()));
                             self.client_error = account::take_unsaved();
-                            self.step_aside(cx);
+                            if stopped {
+                                // Stop was pressed as the game was being created.
+                                self.stop_client();
+                            } else {
+                                self.step_aside(cx);
+                            }
                         }
                         Err(e) => {
                             if e == account::NoOwner::default().to_string() {
@@ -190,7 +195,7 @@ impl Launcher {
                     }
                     self.client_error = notice;
                     self.client_vars = vars;
-                    self.pre_launch_stop = None;
+                    let stopped = self.take_pre_launch_stop();
                     // The start's thread set up the run folder and started the game (#17333).
                     match *started {
                         Ok(launched) => {
@@ -198,7 +203,12 @@ impl Launcher {
                             self.client = Some(launched.running);
                             self.play_spawned = Some(launched.spawned);
                             self.client_run = run.map(|id| (id, Instant::now()));
-                            self.step_aside(cx);
+                            if stopped {
+                                // Stop was pressed as the game was being created.
+                                self.stop_client();
+                            } else {
+                                self.step_aside(cx);
+                            }
                         }
                         // A start that does not happen leaves no session file behind.
                         Err(e) => {
