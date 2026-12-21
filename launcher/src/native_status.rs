@@ -273,16 +273,17 @@ fn enabled_entries(home: &Path) -> Vec<(Mod, String)> {
     type Memo = Vec<(PathBuf, String, Vec<(Mod, String)>)>;
     static MEMO: Mutex<Memo> = Mutex::new(Vec::new());
     let memo = || MEMO.lock().unwrap_or_else(PoisonError::into_inner);
-    // One read of the on/off list for both the key and the answer, so they describe one state;
-    // on the window's thread the key's files are the ones a worker last read
-    // ([`files_fingerprint`]), and a later read changes the key, which reads the answer again.
+    // One read of the on/off list for both the key and the answer, so they describe one state.
+    // On the window's thread the key's files are the ones a worker last read
+    // ([`files_fingerprint`]), which may be from before the list changed: the list read here goes
+    // in the key too, so an answer is never kept under another list's key.
     let list = java::mods_list(home);
     let files = if draws() {
         files_fingerprint(home)
     } else {
         files_fingerprint_with(home, &list)
     };
-    let key = fingerprint_of(home, None, &files);
+    let key = format!("{}\n{list}", fingerprint_of(home, None, &files));
     if let Some((.., entries)) = memo().iter().find(|(h, k, _)| h == home && *k == key) {
         return entries.clone();
     }
@@ -697,6 +698,8 @@ struct FilesRead {
     at: Instant,
     /// Whether a worker reads the folder now.
     reading: bool,
+    /// Whether the window asked since that read began: [`refresh`] reads the folder again.
+    asked: bool,
 }
 
 static FILES_READ: Mutex<Vec<FilesRead>> = Mutex::new(Vec::new());
@@ -713,31 +716,15 @@ pub fn answers() -> u64 {
 /// The part of [`fingerprint`] read from `home`'s files: the on/off list and each native mod's,
 /// its origin's and `mod-browser.json`'s size and time. That is a read per file, and the window
 /// asks several times a frame, so on its thread the answer is the one last read, read again by a
-/// worker once [`FRESH`] has passed; a change counts in [`answers`] (#25505). Only a folder's
-/// first ask reads on the window's thread.
+/// worker once [`FRESH`] has passed ([`refresh`]); a change counts in [`answers`] (#25505). Only
+/// a folder's first ask reads on the window's thread.
 pub fn files_fingerprint(home: &Path) -> String {
     if !draws() {
         return files_fingerprint_with(home, &java::mods_list(home));
     }
-    let reads = || FILES_READ.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(read) = reads().iter_mut().find(|read| read.home == home) {
-        if !read.reading && read.at.elapsed() >= FRESH {
-            read.reading = true;
-            let home = home.to_path_buf();
-            std::thread::spawn(move || {
-                let at = Instant::now();
-                let files = files_fingerprint_with(&home, &java::mods_list(&home));
-                let mut reads = reads();
-                let Some(read) = reads.iter_mut().find(|read| read.home == home) else {
-                    return;
-                };
-                if read.files != files {
-                    read.files = files;
-                    ANSWERS.fetch_add(1, Ordering::Release);
-                }
-                (read.at, read.reading) = (at, false);
-            });
-        }
+    if let Some(read) = files_read().iter_mut().find(|read| read.home == home) {
+        read.asked = true;
+        read_again(read);
         return read.files.clone();
     }
     let at = Instant::now();
@@ -747,9 +734,44 @@ pub fn files_fingerprint(home: &Path) -> String {
         files: files.clone(),
         at,
         reading: false,
+        asked: false,
     };
-    reads().push(read);
+    files_read().push(read);
     files
+}
+
+fn files_read() -> std::sync::MutexGuard<'static, Vec<FilesRead>> {
+    FILES_READ.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Reads again, off the window's thread, the folders the window asked for since their last read
+/// began, once [`FRESH`] has passed: a change made just after a read shows even if nothing draws
+/// the window again meanwhile. The window calls it on its message timer.
+pub fn refresh() {
+    files_read().iter_mut().for_each(read_again);
+}
+
+/// Starts a worker reading `read`'s folder if the window asked for it, [`FRESH`] has passed and
+/// none reads it now; a change counts in [`answers`].
+fn read_again(read: &mut FilesRead) {
+    if !read.asked || read.reading || read.at.elapsed() < FRESH {
+        return;
+    }
+    (read.reading, read.asked) = (true, false);
+    let home = read.home.clone();
+    std::thread::spawn(move || {
+        let at = Instant::now();
+        let files = files_fingerprint_with(&home, &java::mods_list(&home));
+        let mut reads = files_read();
+        let Some(read) = reads.iter_mut().find(|read| read.home == home) else {
+            return;
+        };
+        if read.files != files {
+            read.files = files;
+            ANSWERS.fetch_add(1, Ordering::Release);
+        }
+        (read.at, read.reading) = (at, false);
+    });
 }
 
 /// [`files_fingerprint`] with `list` as the text of the on/off list.
@@ -940,34 +962,65 @@ mod tests {
         assert!(enabled(home.path()).is_empty());
     }
 
+    /// Writes native mod `memo` at `version` to `path`, last written at `time`.
+    fn write_memo_bundle(path: &Path, version: &str, time: std::time::SystemTime) {
+        use std::io::Write;
+        let pin = "a".repeat(40);
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(&file);
+        let manifest = format!(
+            "id = 'memo'\nname = 'memo'\nversion = '{version}'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{pin}'\nmixins = '{pin}'\n"
+        );
+        for (name, bytes) in [
+            ("horizon-mod.toml", manifest.as_str()),
+            ("Cargo.toml", "[package]\nname = 'memo'\nversion = '1'\n"),
+            ("src/lib.rs", "pub fn hooks() {}\n"),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    /// The window's thread keys the mods it turned on by its last read of the folder, which may
+    /// be from before the on/off list changed: the answer read for the new list is never given
+    /// for the old one, on any thread.
+    #[test]
+    fn a_mod_turned_on_and_off_again_is_off_on_every_thread() {
+        use std::time::{Duration, SystemTime};
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().to_path_buf();
+        fs::create_dir_all(home.join(native_mods::INSTALLED)).unwrap();
+        let path = home.join(native_mods::INSTALLED).join("memo.hmod");
+        write_memo_bundle(&path, "1.0", SystemTime::now() - Duration::from_secs(60));
+        let on = |home: &Path| enabled(home).len();
+        std::thread::spawn({
+            let home = home.clone();
+            move || {
+                draws_here();
+                files_fingerprint(&home);
+                java::set_enabled(&home, "memo", true).unwrap();
+                assert_eq!(on(&home), 1, "turned on");
+                java::set_enabled(&home, "memo", false).unwrap();
+                assert_eq!(on(&home), 0, "turned off again, on the window's thread");
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(on(&home), 0, "turned off again, on another thread");
+    }
+
     #[test]
     fn enabled_reads_again_whatever_changed_since() {
-        use std::io::Write;
         use std::time::{Duration, SystemTime};
         let home = std::env::temp_dir().join(format!("native-memo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(home.join(native_mods::INSTALLED)).unwrap();
         let path = home.join(native_mods::INSTALLED).join("memo.hmod");
-        let pin = "a".repeat(40);
         // Every version has the same length, so only the file's time can tell them apart.
-        let write = |version: &str, time: SystemTime| {
-            let file = fs::File::create(&path).unwrap();
-            let mut zip = zip::ZipWriter::new(&file);
-            let manifest = format!(
-                "id = 'memo'\nname = 'memo'\nversion = '{version}'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{pin}'\nmixins = '{pin}'\n"
-            );
-            for (name, bytes) in [
-                ("horizon-mod.toml", manifest.as_str()),
-                ("Cargo.toml", "[package]\nname = 'memo'\nversion = '1'\n"),
-                ("src/lib.rs", "pub fn hooks() {}\n"),
-            ] {
-                zip.start_file(name, zip::write::SimpleFileOptions::default())
-                    .unwrap();
-                zip.write_all(bytes.as_bytes()).unwrap();
-            }
-            zip.finish().unwrap();
-            file.set_modified(time).unwrap();
-        };
+        let write = |version: &str, time: SystemTime| write_memo_bundle(&path, version, time);
         let versions = || -> Vec<String> { enabled(&home).into_iter().map(|m| m.1).collect() };
         let old = SystemTime::now() - Duration::from_secs(60);
         write("1.1", old);
@@ -1164,7 +1217,8 @@ capabilities = ['registries']
     }
 
     /// The window's thread gets a folder's files as last read and never reads them again itself:
-    /// a change shows once a worker has read it, and counts as an answer (#25505).
+    /// a change shows once a worker has read it, from the window's timer alone, and counts as an
+    /// answer (#25505).
     #[test]
     fn the_window_sees_a_changed_folder_after_a_worker_read_it() {
         let scratch = tempfile::tempdir().unwrap();
@@ -1182,12 +1236,19 @@ capabilities = ['registries']
                 before,
                 "read again on the window's thread"
             );
+            // Nothing asks again: the message timer alone reads the change.
+            let kept = || {
+                let reads = files_read();
+                let read = reads.iter().find(|read| read.home == home).unwrap();
+                read.files.clone()
+            };
             let deadline = Instant::now() + Duration::from_secs(10);
-            while answers() == answers_before {
+            while kept() == before {
                 assert!(Instant::now() < deadline, "no worker read the change");
                 std::thread::sleep(Duration::from_millis(20));
-                files_fingerprint(&home);
+                refresh();
             }
+            assert!(answers() > answers_before, "a change counts as an answer");
             let after = files_fingerprint(&home);
             assert_ne!(after, before);
             assert_eq!(

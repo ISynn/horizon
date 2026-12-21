@@ -13,6 +13,7 @@ impl Launcher {
             changed = true;
         }
         // A worker found the native mods' files changed: what is drawn from them is read again.
+        horizon_launcher::native_status::refresh();
         let answers = horizon_launcher::native_status::answers();
         if answers != self.native_answers {
             self.native_answers = answers;
