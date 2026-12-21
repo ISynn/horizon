@@ -4,7 +4,9 @@
 use crate::{backend, browser::java, native_mods};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// A native mod: its id, its version and a digest of its files (None for a build from before
 /// `native-mods.json` kept them).
@@ -271,9 +273,16 @@ fn enabled_entries(home: &Path) -> Vec<(Mod, String)> {
     type Memo = Vec<(PathBuf, String, Vec<(Mod, String)>)>;
     static MEMO: Mutex<Memo> = Mutex::new(Vec::new());
     let memo = || MEMO.lock().unwrap_or_else(PoisonError::into_inner);
-    // One read of the on/off list for both the key and the answer, so they describe one state.
+    // One read of the on/off list for both the key and the answer, so they describe one state;
+    // on the window's thread the key's files are the ones a worker last read
+    // ([`files_fingerprint`]), and a later read changes the key, which reads the answer again.
     let list = java::mods_list(home);
-    let key = fingerprint_with(home, None, &list);
+    let files = if draws() {
+        files_fingerprint(home)
+    } else {
+        files_fingerprint_with(home, &list)
+    };
+    let key = fingerprint_of(home, None, &files);
     if let Some((.., entries)) = memo().iter().find(|(h, k, _)| h == home && *k == key) {
         return entries.clone();
     }
@@ -651,17 +660,102 @@ fn parse_built(about: &serde_json::Value) -> Vec<Mod> {
         .collect()
 }
 
-/// What [`state`] depends on, cheap to read on every frame: the folder, the version, the on/off
-/// list and each `.hmod`'s size and time. The Mods page reads the mods again when it changes.
+/// What [`state`] depends on: the folder, the version, the on/off list and each `.hmod`'s size
+/// and time ([`files_fingerprint`]). The Mods page reads the mods again when it changes.
 pub fn fingerprint(home: &Path, version: Option<&str>) -> String {
-    fingerprint_with(home, version, &java::mods_list(home))
+    fingerprint_of(home, version, &files_fingerprint(home))
 }
 
-/// [`fingerprint`] with `list` as the text of the on/off list.
-fn fingerprint_with(home: &Path, version: Option<&str>, list: &str) -> String {
-    let mut out = format!("{}\n{version:?}\n", home.display());
+/// [`fingerprint`] with `files` as its files' part.
+fn fingerprint_of(home: &Path, version: Option<&str>, files: &str) -> String {
+    format!("{}\n{version:?}\n{files}", home.display())
+}
+
+thread_local! {
+    /// Whether this thread draws the window ([`draws_here`]).
+    static DRAWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as the one that draws the window: there [`files_fingerprint`] gives
+/// what a worker last read instead of reading the disk.
+pub fn draws_here() {
+    DRAWS.with(|draws| draws.set(true));
+}
+
+fn draws() -> bool {
+    DRAWS.with(std::cell::Cell::get)
+}
+
+/// How long the window takes a folder's files as read before a worker reads them again.
+const FRESH: Duration = Duration::from_millis(250);
+
+/// A folder's files' part as last read for the window's thread.
+struct FilesRead {
+    home: PathBuf,
+    files: String,
+    /// When the read that gave `files` began.
+    at: Instant,
+    /// Whether a worker reads the folder now.
+    reading: bool,
+}
+
+static FILES_READ: Mutex<Vec<FilesRead>> = Mutex::new(Vec::new());
+
+/// How many times a worker found a folder's files changed ([`answers`]).
+static ANSWERS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the changes workers found in the files the window was given: when it changes, the
+/// window draws again with the new files.
+pub fn answers() -> u64 {
+    ANSWERS.load(Ordering::Acquire)
+}
+
+/// The part of [`fingerprint`] read from `home`'s files: the on/off list and each native mod's,
+/// its origin's and `mod-browser.json`'s size and time. That is a read per file, and the window
+/// asks several times a frame, so on its thread the answer is the one last read, read again by a
+/// worker once [`FRESH`] has passed; a change counts in [`answers`] (#25505). Only a folder's
+/// first ask reads on the window's thread.
+pub fn files_fingerprint(home: &Path) -> String {
+    if !draws() {
+        return files_fingerprint_with(home, &java::mods_list(home));
+    }
+    let reads = || FILES_READ.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(read) = reads().iter_mut().find(|read| read.home == home) {
+        if !read.reading && read.at.elapsed() >= FRESH {
+            read.reading = true;
+            let home = home.to_path_buf();
+            std::thread::spawn(move || {
+                let at = Instant::now();
+                let files = files_fingerprint_with(&home, &java::mods_list(&home));
+                let mut reads = reads();
+                let Some(read) = reads.iter_mut().find(|read| read.home == home) else {
+                    return;
+                };
+                if read.files != files {
+                    read.files = files;
+                    ANSWERS.fetch_add(1, Ordering::Release);
+                }
+                (read.at, read.reading) = (at, false);
+            });
+        }
+        return read.files.clone();
+    }
+    let at = Instant::now();
+    let files = files_fingerprint_with(home, &java::mods_list(home));
+    let read = FilesRead {
+        home: home.to_path_buf(),
+        files: files.clone(),
+        at,
+        reading: false,
+    };
+    reads().push(read);
+    files
+}
+
+/// [`files_fingerprint`] with `list` as the text of the on/off list.
+fn files_fingerprint_with(home: &Path, list: &str) -> String {
     // The on/off list (`browser::java::is_enabled`).
-    out += list;
+    let mut out = list.to_owned();
     for path in listed(home)
         .into_iter()
         .chain(wasm_hmods(home))
@@ -1067,6 +1161,42 @@ capabilities = ['registries']
             expected.insert(0, ("horizon-mods/Gem.hmod", false));
         }
         assert_eq!(seen, expected);
+    }
+
+    /// The window's thread gets a folder's files as last read and never reads them again itself:
+    /// a change shows once a worker has read it, and counts as an answer (#25505).
+    #[test]
+    fn the_window_sees_a_changed_folder_after_a_worker_read_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().to_path_buf();
+        let folder = home.join(native_mods::INSTALLED);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("first.hmod"), b"one").unwrap();
+        std::thread::spawn(move || {
+            draws_here();
+            let before = files_fingerprint(&home);
+            let answers_before = answers();
+            fs::write(folder.join("second.hmod"), b"two").unwrap();
+            assert_eq!(
+                files_fingerprint(&home),
+                before,
+                "read again on the window's thread"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while answers() == answers_before {
+                assert!(Instant::now() < deadline, "no worker read the change");
+                std::thread::sleep(Duration::from_millis(20));
+                files_fingerprint(&home);
+            }
+            let after = files_fingerprint(&home);
+            assert_ne!(after, before);
+            assert_eq!(
+                after,
+                files_fingerprint_with(&home, &java::mods_list(&home))
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
