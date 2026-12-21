@@ -309,7 +309,9 @@ A controller drives the launcher while its window is in front, as a Steam Deck i
 (`src/gamepad.rs`, read with gilrs as the game reads pads): the D-pad or the left stick moves the
 focus to the nearest control that way (`src/pad_nav.rs`), A presses it (the first press, with
 nothing focused, goes to Play), B goes back as Escape does, LB and RB change the page and the right
-stick scrolls. The pointer follows the focus, so a row shows its buttons. A on a text field opens
+stick scrolls. Y presses Home's Play from any page (with the selected game running or starting it
+only brings Home up), LT and RT open the instance tab before or after the open one on Home, round
+the strip, and Menu opens Settings and closes it again. The pointer follows the focus, so a row shows its buttons. A on a text field opens
 Steam's keyboard on a Steam Deck. A control is reachable when it goes through `keyboard()` (Tab
 reaches it too) and a text field when its box carries `pad_nav::field`.
 
