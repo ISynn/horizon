@@ -858,18 +858,28 @@ fn kind_pill(kind: ModKind) -> Div {
 impl Launcher {
     /// Under Home's head: a build that stopped or was refused, with its remedy, even when the
     /// Mods tab is not the one open (Build and play starts from the Play button).
-    pub(super) fn glass_build_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn glass_build_notice(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let mine = self
             .selected_instance()
             .is_some_and(|i| self.native_for.as_deref() == Some(i.id.as_str()));
-        if !mine
-            || self.home_tab == home_tabs::HomeTab::Mods
-            || (self.native_error.is_none() && self.native_worlds.is_none())
-        {
+        if !mine || (self.native_error.is_none() && self.native_worlds.is_none()) {
+            return None;
+        }
+        // The tab the strip has open, not the one asked for: right after startup that is
+        // Overview, which the glass look doesn't have, and Installed mods is open with the card
+        // in it (#25695).
+        let shown = self.home_tab_list(cx).into_iter().map(|(tab, _)| tab);
+        if crate::glass_home_tabs::open_tab(shown, self.home_tab) == home_tabs::HomeTab::Mods {
             return None;
         }
         let card = self.native_build(cx)?;
-        Some(crate::glass::plate(radius::PANEL).p(px(20.)).child(card))
+        // Its own id, so its buttons are never the same elements as a card drawn elsewhere.
+        Some(
+            crate::glass::plate(radius::PANEL)
+                .id("glass-build-notice")
+                .p(px(20.))
+                .child(card),
+        )
     }
 }
 
