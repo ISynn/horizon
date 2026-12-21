@@ -867,9 +867,12 @@ impl Launcher {
         }
         // The tab the strip has open, not the one asked for: right after startup that is
         // Overview, which the glass look doesn't have, and Installed mods is open with the card
-        // in it (#25695).
+        // in it (#25695) -- once its list is drawn; while it is read, or when it isn't there to
+        // read, the tab shows no card and this one stays.
         let shown = self.home_tab_list(cx).into_iter().map(|(tab, _)| tab);
-        if crate::glass_home_tabs::open_tab(shown, self.home_tab) == home_tabs::HomeTab::Mods {
+        let open = crate::glass_home_tabs::open_tab(shown, self.home_tab);
+        let m = &self.instance_mods;
+        if !notice_above_tabs(open, m.fresh && !m.list.is_empty()) {
             return None;
         }
         let card = self.native_build(cx)?;
@@ -883,9 +886,25 @@ impl Launcher {
     }
 }
 
+/// Whether the build notice goes above Home's tabs: not while Installed mods is `open` with its
+/// list drawn (`mods_listed`), which carries the same card (`glass_instance_mods`).
+fn notice_above_tabs(open: home_tabs::HomeTab, mods_listed: bool) -> bool {
+    !(open == home_tabs::HomeTab::Mods && mods_listed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One build card on Home: the tab's while Installed mods is open with its list drawn,
+    /// the one above the tabs otherwise, a list still being read included (#25695).
+    #[test]
+    fn the_build_notice_goes_above_the_tabs_only_while_the_mods_tab_has_no_card() {
+        use home_tabs::HomeTab::*;
+        assert!(!notice_above_tabs(Mods, true));
+        assert!(notice_above_tabs(Mods, false), "the list is being read");
+        assert!(notice_above_tabs(Worlds, true));
+    }
 
     #[test]
     fn kept_missing_row_maps_to_changed_error() {
